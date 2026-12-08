@@ -1,12 +1,13 @@
-#include <stdlib.h>
+#ifndef ZSET_H
+#define ZSET_H
+
+#include <stddef.h>
 #include <stdint.h>
-#include <assert.h>
-#include <math.h>
 
 #define ZSKIPLIST_MAXLEVEL 32
-#define ZSKIPLIST_P 0.25 
+#define ZSKIPLIST_P 0.25
 
-typedef uint64_t objid;
+typedef int64_t objid;
 
 typedef struct skiplistNode {
     objid ele;
@@ -14,32 +15,35 @@ typedef struct skiplistNode {
     struct skiplistNode *backward;
     struct skiplistLevel {
         struct skiplistNode *forward;
-        unsigned long span;
+        size_t span;
     } level[];
 } skiplistNode;
 
 typedef struct skiplist {
     struct skiplistNode *header, *tail;
-    unsigned long length;
+    size_t length;
     int level;
+    uint64_t rng_state;
 } skiplist;
 
 typedef struct zset {
     skiplist *zsl;
     int reverse;
-    int max_length;
+    size_t max_length;
 } zset;
 
-typedef struct zset_iterator {
-    objid ele;
-    int64_t score;
-} zset_iterator;
+zset *zsetCreate(size_t max_length, int reverse);
+void zsetFree(zset *zs);
+void zsetClear(zset *zs);
 
-zset *zsetCreate(int max_length, int reverse);
 skiplistNode *zslInsert(skiplist *zsl, int64_t score, objid ele);
 skiplistNode *zslUpdateScore(skiplist *zsl, int64_t curscore, objid ele, int64_t newscore);
 int zslDelete(skiplist *zsl, int64_t score, objid ele, skiplistNode **node);
-void zslFree(zset *zset);
-zset_iterator **zslGetRange(zset *zset, int start, int end);
-objid *zslDeleteRangeByRank(skiplist *zsl, unsigned int start, unsigned int end);
-int zslGetLength(zset *zset);
+skiplistNode *zslGetElementByRank(const skiplist *zsl, size_t rank);
+size_t zslGetRank(const skiplist *zsl, int64_t score, objid ele);
+size_t zslDeleteRangeByRank(skiplist *zsl, size_t start, size_t end, objid *removed_buf, size_t buf_cap);
+
+size_t zsetGetLength(const zset *zs);
+size_t zsetGetRank(const zset *zs, int64_t score, objid ele);
+
+#endif /* ZSET_H */

@@ -1,160 +1,237 @@
 #include "zset.h"
 #include "lua.h"
 #include "lauxlib.h"
+#include <limits.h>
 
 static const char *zset_metatable = "lua-zset";
 
 typedef struct lua_zset {
     zset *ob;
-    int score_table_ref;
 } lua_zset;
 
-int
-lfree(lua_State *L) {
-    lua_zset *zset = luaL_checkudata(L, 1, zset_metatable);
-    if (zset->ob != NULL) {
-        zslFree(zset->ob);
-        zset->ob = NULL;
+static zset *check_zset(lua_State *L, int idx) {
+    lua_zset *ud = (lua_zset *)luaL_checkudata(L, idx, zset_metatable);
+    if (ud->ob == NULL) {
+        luaL_error(L, "attempt to use a freed zset");
     }
-    if (zset->score_table_ref != LUA_NOREF) {
-        int ref = zset->score_table_ref;
-        zset->score_table_ref = LUA_NOREF;
-        luaL_unref(L, LUA_REGISTRYINDEX, ref);
+    return ud->ob;
+}
+
+static int lfree(lua_State *L) {
+    lua_zset *ud = (lua_zset *)luaL_checkudata(L, 1, zset_metatable);
+    if (ud->ob != NULL) {
+        zsetFree(ud->ob);
+        ud->ob = NULL;
     }
     return 0;
 }
 
-int
-lcreate(lua_State *L) {
-    int max_length = luaL_optinteger(L, 1, 0);
-    int reverse = luaL_optinteger(L, 2, 0);
-    lua_zset *zset = lua_newuserdata(L, sizeof(lua_zset));
-    zset->ob = zsetCreate(max_length, reverse);
-    lua_newtable(L);
-    zset->score_table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+static int lcreate(lua_State *L) {
+    lua_Integer max_length = luaL_optinteger(L, 1, 0);
+    luaL_argcheck(L, max_length >= 0, 1, "max_length must be non-negative");
+
+    int reverse = 0;
+    if (lua_isboolean(L, 2)) {
+        reverse = lua_toboolean(L, 2);
+    } else if (!lua_isnoneornil(L, 2)) {
+        reverse = luaL_checkinteger(L, 2) != 0;
+    }
+
+    lua_zset *ud = (lua_zset *)lua_newuserdatauv(L, sizeof(lua_zset), 1);
+    ud->ob = NULL;
     luaL_getmetatable(L, zset_metatable);
     lua_setmetatable(L, -2);
+
+    lua_newtable(L);
+    lua_setiuservalue(L, -2, 1);
+
+    ud->ob = zsetCreate((size_t)max_length, reverse);
+    if (ud->ob == NULL) {
+        return luaL_error(L, "out of memory creating zset");
+    }
     return 1;
 }
 
-int lupdate(lua_State *L) {
-    lua_zset *zset = luaL_checkudata(L, 1, zset_metatable);
-    objid ele = (objid)luaL_checknumber(L, 2);
-    double newscore = luaL_checknumber(L, 3);
-    
-    lua_rawgeti(L, LUA_REGISTRYINDEX, zset->score_table_ref);
-    lua_pushnumber(L, ele);
-    lua_gettable(L, -2);
-    
-    if (lua_isnil(L, -1)) {
-        lua_pop(L, 2);
-        // printf("insert newscore: %ld %f\n", ele, newscore);
-        skiplistNode *node = zslInsert(zset->ob->zsl, newscore, ele);
-        if (node == NULL) {
-            lua_pushnil(L);
-            return 1;
+static int lupdate(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    objid ele = (objid)luaL_checkinteger(L, 2);
+    int64_t newscore = (int64_t)luaL_checkinteger(L, 3);
+
+    lua_getiuservalue(L, 1, 1);
+    int score_tbl = lua_gettop(L);
+
+    lua_pushinteger(L, (lua_Integer)ele);
+    int t = lua_rawget(L, score_tbl);
+
+    if (t == LUA_TNIL) {
+        lua_pop(L, 1);
+        if (zslInsert(zs->zsl, newscore, ele) == NULL) {
+            return luaL_error(L, "out of memory inserting into zset");
+        }
+        lua_pushinteger(L, (lua_Integer)ele);
+        lua_pushinteger(L, (lua_Integer)newscore);
+        lua_rawset(L, score_tbl);
+    } else {
+        int64_t curscore = (int64_t)lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        if (curscore != newscore) {
+            if (zslUpdateScore(zs->zsl, curscore, ele, newscore) == NULL) {
+                return luaL_error(L, "failed to update zset score");
+            }
+            lua_pushinteger(L, (lua_Integer)ele);
+            lua_pushinteger(L, (lua_Integer)newscore);
+            lua_rawset(L, score_tbl);
+        }
+    }
+
+    size_t len = zsetGetLength(zs);
+    if (zs->max_length > 0 && len > zs->max_length) {
+        size_t excess = len - zs->max_length;
+        int narr = (excess > (size_t)INT_MAX) ? INT_MAX : (int)excess;
+        lua_createtable(L, narr, 0);
+        int result_tbl = lua_gettop(L);
+        lua_Integer out_idx = 0;
+
+        while (zsetGetLength(zs) > zs->max_length) {
+            size_t cur_len = zsetGetLength(zs);
+            size_t batch = cur_len - zs->max_length;
+            if (batch > 16) {
+                batch = 16;
+            }
+            size_t del_start = zs->reverse ? 1 : (cur_len - batch + 1);
+            size_t del_end = zs->reverse ? batch : cur_len;
+            objid buf[16];
+            size_t removed = zslDeleteRangeByRank(zs->zsl, del_start, del_end, buf, batch);
+            if (removed == 0) {
+                break;
+            }
+            for (size_t i = 0; i < removed; i++) {
+                lua_pushinteger(L, (lua_Integer)buf[i]);
+                lua_pushnil(L);
+                lua_rawset(L, score_tbl);
+
+                lua_pushinteger(L, (lua_Integer)buf[i]);
+                lua_rawseti(L, result_tbl, ++out_idx);
+            }
         }
     } else {
-        double curscore = lua_tonumber(L, -1);
-        // printf("update curscore: %ld %f\n", ele, curscore);
-        lua_pop(L, 2);
-        skiplistNode *node = zslUpdateScore(zset->ob->zsl, curscore, ele, newscore);
-        if (node == NULL) {
-            lua_pushnil(L);
-            return 1;
-        }
+        lua_createtable(L, 0, 0);
     }
-    lua_rawgeti(L, LUA_REGISTRYINDEX, zset->score_table_ref);
-    lua_pushnumber(L, ele);
-    lua_pushnumber(L, newscore);
-    lua_settable(L, -3);
-    lua_pop(L, 1);
-    
-    lua_newtable(L);
-    int len = zslGetLength(zset->ob);
-    if (zset->ob->max_length > 0 && len > zset->ob->max_length) {
-        objid *remove_ele = zslDeleteRangeByRank(zset->ob->zsl, zset->ob->max_length + 1, len);
-        for (int i = 0; i < len - zset->ob->max_length; i++) {
-            lua_rawgeti(L, LUA_REGISTRYINDEX, zset->score_table_ref);
-            lua_pushnumber(L, remove_ele[i]);
-            lua_pushnil(L);
-            lua_settable(L, -3);
-            lua_pop(L, 1);
-            
-            lua_pushinteger(L, i + 1);     
-            lua_pushnumber(L, remove_ele[i]); 
-            lua_settable(L, -3);    
-        }
-        free(remove_ele);
-    }
- 
+
     return 1;
 }
 
-int lgetscore(lua_State *L) {
-    lua_zset *zset = luaL_checkudata(L, 1, zset_metatable);
-    objid ele = (objid)luaL_checknumber(L, 2);
-    
-    lua_rawgeti(L, LUA_REGISTRYINDEX, zset->score_table_ref);
-    lua_pushnumber(L, ele);
-    lua_gettable(L, -2);
-    
-    if (lua_isnil(L, -1)) {
-        lua_pop(L, 2);
+static int lgetscore(lua_State *L) {
+    check_zset(L, 1);
+    objid ele = (objid)luaL_checkinteger(L, 2);
+
+    lua_getiuservalue(L, 1, 1);
+    lua_pushinteger(L, (lua_Integer)ele);
+    lua_rawget(L, -2);
+    return 1;
+}
+
+static int lrank(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    objid ele = (objid)luaL_checkinteger(L, 2);
+
+    lua_getiuservalue(L, 1, 1);
+    lua_pushinteger(L, (lua_Integer)ele);
+    if (lua_rawget(L, -2) == LUA_TNIL) {
+        return 1;
+    }
+
+    int64_t score = (int64_t)lua_tointeger(L, -1);
+    size_t rank = zsetGetRank(zs, score, ele);
+    if (rank == 0) {
         lua_pushnil(L);
-    } else {
-        lua_remove(L, -2);
+        return 1;
     }
-    
+    lua_pushinteger(L, (lua_Integer)rank);
     return 1;
 }
 
-int 
-ldelete(lua_State *L) {
-    lua_zset *zset = luaL_checkudata(L, 1, zset_metatable);
-    objid ele = (objid)luaL_checknumber(L, 2);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, zset->score_table_ref);
-    lua_pushnumber(L, ele);
-    lua_gettable(L, -2);
-    if (lua_isnil(L, -1)) {
-        lua_pop(L, 2);
-        return 0;
-    }
-    double score = lua_tonumber(L, -1);
-    lua_pop(L, 2);
+static int ldelete(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    objid ele = (objid)luaL_checkinteger(L, 2);
 
-    zslDelete(zset->ob->zsl, score, ele, NULL);
-    
-    lua_rawgeti(L, LUA_REGISTRYINDEX, zset->score_table_ref);
-    lua_pushnumber(L, ele);
-    lua_pushnil(L);
-    lua_settable(L, -3);
+    lua_getiuservalue(L, 1, 1);
+    int score_tbl = lua_gettop(L);
+
+    lua_pushinteger(L, (lua_Integer)ele);
+    if (lua_rawget(L, score_tbl) == LUA_TNIL) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    int64_t score = (int64_t)lua_tointeger(L, -1);
     lua_pop(L, 1);
-    
-    return 0;
+
+    int deleted = zslDelete(zs->zsl, score, ele, NULL);
+
+    lua_pushinteger(L, (lua_Integer)ele);
+    lua_pushnil(L);
+    lua_rawset(L, score_tbl);
+
+    lua_pushboolean(L, deleted);
+    return 1;
 }
 
-int lrange(lua_State *L) {
-    lua_zset *zset = luaL_checkudata(L, 1, zset_metatable);
-    int start = luaL_checknumber(L, 2);
-    int end = luaL_checknumber(L, 3);
-    
-    zset_iterator **iter = zslGetRange(zset->ob, start, end);
-    lua_newtable(L);
-    for (int i = 0; iter[i] != NULL; i++) {
-        lua_newtable(L);
-        lua_pushstring(L, "key");
-        lua_pushnumber(L, iter[i]->ele);
-        lua_settable(L, -3);
-        lua_pushstring(L, "score");
-        lua_pushnumber(L, iter[i]->score);
-        lua_settable(L, -3);
-        lua_pushstring(L, "rank");
-        lua_pushnumber(L, start + i + 1);
-        lua_settable(L, -3);
-        lua_rawseti(L, -2, i + 1);
+static int lrange(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    lua_Integer start = luaL_checkinteger(L, 2);
+    lua_Integer end = luaL_checkinteger(L, 3);
+
+    if (start < 0) {
+        start = 0;
+    }
+
+    size_t len = zsetGetLength(zs);
+    if (len == 0 || end < start || (uint64_t)start >= len) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    size_t real_start = (size_t)start;
+    size_t real_end = ((uint64_t)end >= len) ? (len - 1) : (size_t)end;
+    size_t count = real_end - real_start + 1;
+
+    skiplistNode *ln;
+    if (zs->reverse) {
+        size_t rank = len - real_start;
+        ln = (real_start == 0) ? zs->zsl->tail : zslGetElementByRank(zs->zsl, rank);
+    } else {
+        ln = (real_start == 0) ? zs->zsl->header->level[0].forward : zslGetElementByRank(zs->zsl, real_start + 1);
+    }
+
+    int narr = (count > (size_t)INT_MAX) ? INT_MAX : (int)count;
+    lua_createtable(L, narr, 0);
+    for (size_t i = 0; i < count && ln != NULL; i++) {
+        lua_createtable(L, 0, 3);
+        lua_pushinteger(L, (lua_Integer)ln->ele);
+        lua_setfield(L, -2, "key");
+        lua_pushinteger(L, (lua_Integer)ln->score);
+        lua_setfield(L, -2, "score");
+        lua_pushinteger(L, (lua_Integer)(real_start + i + 1));
+        lua_setfield(L, -2, "rank");
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+        ln = zs->reverse ? ln->backward : ln->level[0].forward;
     }
     return 1;
+}
+
+static int llen(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    lua_pushinteger(L, (lua_Integer)zsetGetLength(zs));
+    return 1;
+}
+
+static int lclear(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    lua_newtable(L);
+    zsetClear(zs);
+    lua_setiuservalue(L, 1, 1);
+    return 0;
 }
 
 static const struct luaL_Reg zsetlib[] = {
@@ -165,8 +242,11 @@ static const struct luaL_Reg zsetlib[] = {
 static const struct luaL_Reg zset_methods[] = {
     {"update", lupdate},
     {"getscore", lgetscore},
+    {"rank", lrank},
     {"delete", ldelete},
     {"range", lrange},
+    {"len", llen},
+    {"clear", lclear},
     {NULL, NULL}
 };
 
@@ -175,6 +255,8 @@ int luaopen_zset(lua_State *L) {
     lua_pushvalue(L, -1);
     lua_setfield(L, -2, "__index");
     luaL_setfuncs(L, zset_methods, 0);
+    lua_pushcfunction(L, llen);
+    lua_setfield(L, -2, "__len");
     lua_pushcfunction(L, lfree);
     lua_setfield(L, -2, "__gc");
     lua_pushstring(L, "protected");
@@ -184,4 +266,3 @@ int luaopen_zset(lua_State *L) {
     luaL_newlib(L, zsetlib);
     return 1;
 }
-
