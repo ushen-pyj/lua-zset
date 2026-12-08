@@ -1,8 +1,39 @@
 #include "zset.h"
+#include <stdalign.h>
 #include <stdlib.h>
+#include <string.h>
 
-static inline int _objid_cmp(objid a, objid b) {
-    return (a < b) ? -1 : (a > b ? 1 : 0);
+_Static_assert(sizeof(skiplistNode) % alignof(int64_t) == 0,
+               "skiplistNode must be aligned for int64_t scores");
+_Static_assert(alignof(skiplistLevel) <= alignof(int64_t),
+               "skiplistLevel alignment must not exceed int64_t");
+
+static inline int _cmp_i64(int64_t a, int64_t b, int8_t dir) {
+    int cmp = (a < b) ? -1 : (a > b ? 1 : 0);
+    return dir < 0 ? -cmp : cmp;
+}
+
+int zslCompare(const skiplist *zsl, const int64_t *scores_a, objid ele_a,
+               const int64_t *scores_b, objid ele_b) {
+    uint8_t nkeys = zsl->nkeys;
+    for (uint8_t i = 0; i < nkeys; i++) {
+        if (scores_a[i] != scores_b[i]) {
+            return _cmp_i64(scores_a[i], scores_b[i], zsl->dirs[i]);
+        }
+    }
+    if (ele_a != ele_b) {
+        return _cmp_i64(ele_a, ele_b, zsl->key_dir);
+    }
+    return 0;
+}
+
+int zslScoresEqual(const int64_t *a, const int64_t *b, uint8_t nkeys) {
+    for (uint8_t i = 0; i < nkeys; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static uint64_t _zslSeed(const void *ptr) {
@@ -33,14 +64,21 @@ static int _zslRandomLevel(skiplist *zsl) {
     return level;
 }
 
-static skiplistNode *_zslCreateNode(int level, int64_t score, objid ele) {
-    skiplistNode *zn = malloc(sizeof(*zn) + (size_t)level * sizeof(struct skiplistLevel));
+static skiplistNode *_zslCreateNode(int level, uint8_t nkeys, const int64_t *scores, objid ele) {
+    size_t scores_bytes = (size_t)nkeys * sizeof(int64_t);
+    size_t total = sizeof(skiplistNode) + scores_bytes + (size_t)level * sizeof(skiplistLevel);
+    skiplistNode *zn = malloc(total);
     if (!zn) {
         return NULL;
     }
-    zn->score = score;
     zn->ele = ele;
     zn->backward = NULL;
+    zn->level = (skiplistLevel *)((char *)zn + sizeof(skiplistNode) + scores_bytes);
+    if (scores) {
+        memcpy(zn->scores, scores, scores_bytes);
+    } else {
+        memset(zn->scores, 0, scores_bytes);
+    }
     return zn;
 }
 
@@ -48,18 +86,29 @@ static void _zslFreeNode(skiplistNode *node) {
     free(node);
 }
 
-static skiplist *_zslCreate(void) {
+static skiplist *_zslCreate(uint8_t nkeys, const int8_t *dirs, int8_t key_dir) {
+    if (nkeys == 0 || nkeys > ZSET_MAX_KEYS || !dirs) {
+        return NULL;
+    }
     skiplist *zsl = malloc(sizeof(*zsl));
     if (!zsl) {
         return NULL;
     }
-    zsl->header = _zslCreateNode(ZSKIPLIST_MAXLEVEL, 0, 0);
+    zsl->header = _zslCreateNode(ZSKIPLIST_MAXLEVEL, nkeys, NULL, 0);
     if (!zsl->header) {
         free(zsl);
         return NULL;
     }
     zsl->level = 1;
     zsl->length = 0;
+    zsl->nkeys = nkeys;
+    for (uint8_t i = 0; i < nkeys; i++) {
+        zsl->dirs[i] = dirs[i] < 0 ? -1 : 1;
+    }
+    for (uint8_t i = nkeys; i < ZSET_MAX_KEYS; i++) {
+        zsl->dirs[i] = 1;
+    }
+    zsl->key_dir = key_dir < 0 ? -1 : 1;
     zsl->rng_state = _zslSeed(zsl);
     for (int j = 0; j < ZSKIPLIST_MAXLEVEL; j++) {
         zsl->header->level[j].forward = NULL;
@@ -119,16 +168,14 @@ static void _zslDeleteNode(skiplist *zsl, skiplistNode *x, skiplistNode **update
 static skiplistNode *_zslInsertNode(skiplist *zsl, skiplistNode *newnode, int level) {
     skiplistNode *update[ZSKIPLIST_MAXLEVEL];
     size_t rank[ZSKIPLIST_MAXLEVEL];
-    int64_t score = newnode->score;
+    const int64_t *scores = newnode->scores;
     objid ele = newnode->ele;
 
     skiplistNode *x = zsl->header;
     for (int i = zsl->level - 1; i >= 0; i--) {
         rank[i] = (i == zsl->level - 1) ? 0 : rank[i + 1];
         while (x->level[i].forward &&
-               (x->level[i].forward->score < score ||
-                (x->level[i].forward->score == score &&
-                 _objid_cmp(x->level[i].forward->ele, ele) < 0))) {
+               zslCompare(zsl, x->level[i].forward->scores, x->level[i].forward->ele, scores, ele) < 0) {
             rank[i] += x->level[i].span;
             x = x->level[i].forward;
         }
@@ -166,19 +213,26 @@ static skiplistNode *_zslInsertNode(skiplist *zsl, skiplistNode *newnode, int le
     return newnode;
 }
 
-zset *zsetCreate(size_t max_length, int reverse) {
+zset *zsetCreateMulti(size_t max_length, uint8_t nkeys, const int8_t *dirs, int8_t key_dir) {
+    if (nkeys == 0 || nkeys > ZSET_MAX_KEYS || !dirs) {
+        return NULL;
+    }
     zset *zs = malloc(sizeof(*zs));
     if (!zs) {
         return NULL;
     }
-    zs->zsl = _zslCreate();
+    zs->zsl = _zslCreate(nkeys, dirs, key_dir);
     if (!zs->zsl) {
         free(zs);
         return NULL;
     }
-    zs->reverse = reverse ? 1 : 0;
     zs->max_length = max_length;
     return zs;
+}
+
+zset *zsetCreate(size_t max_length, int reverse) {
+    int8_t dir = reverse ? -1 : 1;
+    return zsetCreateMulti(max_length, 1, &dir, dir);
 }
 
 void zsetFree(zset *zs) {
@@ -196,20 +250,20 @@ void zsetClear(zset *zs) {
     _zslClearNodes(zs->zsl);
 }
 
-skiplistNode *zslInsert(skiplist *zsl, int64_t score, objid ele) {
-    if (!zsl) {
+skiplistNode *zslInsert(skiplist *zsl, const int64_t *scores, objid ele) {
+    if (!zsl || !scores) {
         return NULL;
     }
     int level = _zslRandomLevel(zsl);
-    skiplistNode *newnode = _zslCreateNode(level, score, ele);
+    skiplistNode *newnode = _zslCreateNode(level, zsl->nkeys, scores, ele);
     if (!newnode) {
         return NULL;
     }
     return _zslInsertNode(zsl, newnode, level);
 }
 
-skiplistNode *zslUpdateScore(skiplist *zsl, int64_t curscore, objid ele, int64_t newscore) {
-    if (!zsl) {
+skiplistNode *zslUpdateScore(skiplist *zsl, const int64_t *curscores, objid ele, const int64_t *newscores) {
+    if (!zsl || !curscores || !newscores) {
         return NULL;
     }
 
@@ -217,32 +271,32 @@ skiplistNode *zslUpdateScore(skiplist *zsl, int64_t curscore, objid ele, int64_t
     skiplistNode *x = zsl->header;
     for (int i = zsl->level - 1; i >= 0; i--) {
         while (x->level[i].forward &&
-               (x->level[i].forward->score < curscore ||
-                (x->level[i].forward->score == curscore &&
-                 _objid_cmp(x->level[i].forward->ele, ele) < 0))) {
+               zslCompare(zsl, x->level[i].forward->scores, x->level[i].forward->ele, curscores, ele) < 0) {
             x = x->level[i].forward;
         }
         update[i] = x;
     }
 
     x = x->level[0].forward;
-    if (!x || x->score != curscore || x->ele != ele) {
+    if (!x || x->ele != ele || !zslScoresEqual(x->scores, curscores, zsl->nkeys)) {
         return NULL;
     }
 
-    if (curscore == newscore) {
+    if (zslScoresEqual(curscores, newscores, zsl->nkeys)) {
         return x;
     }
 
-    if ((x->backward == NULL || x->backward->score < newscore) &&
-        (x->level[0].forward == NULL || x->level[0].forward->score > newscore)) {
-        x->score = newscore;
+    if ((x->backward == NULL ||
+         zslCompare(zsl, x->backward->scores, x->backward->ele, newscores, ele) < 0) &&
+        (x->level[0].forward == NULL ||
+         zslCompare(zsl, newscores, ele, x->level[0].forward->scores, x->level[0].forward->ele) < 0)) {
+        memcpy(x->scores, newscores, (size_t)zsl->nkeys * sizeof(int64_t));
         return x;
     }
 
     /* Pre-allocate before deleting so OOM leaves the skiplist intact. */
     int level = _zslRandomLevel(zsl);
-    skiplistNode *newnode = _zslCreateNode(level, newscore, x->ele);
+    skiplistNode *newnode = _zslCreateNode(level, zsl->nkeys, newscores, x->ele);
     if (!newnode) {
         return NULL;
     }
@@ -253,8 +307,8 @@ skiplistNode *zslUpdateScore(skiplist *zsl, int64_t curscore, objid ele, int64_t
     return newnode;
 }
 
-int zslDelete(skiplist *zsl, int64_t score, objid ele, skiplistNode **node) {
-    if (!zsl) {
+int zslDelete(skiplist *zsl, const int64_t *scores, objid ele, skiplistNode **node) {
+    if (!zsl || !scores) {
         return 0;
     }
 
@@ -262,16 +316,14 @@ int zslDelete(skiplist *zsl, int64_t score, objid ele, skiplistNode **node) {
     skiplistNode *x = zsl->header;
     for (int i = zsl->level - 1; i >= 0; i--) {
         while (x->level[i].forward &&
-               (x->level[i].forward->score < score ||
-                (x->level[i].forward->score == score &&
-                 _objid_cmp(x->level[i].forward->ele, ele) < 0))) {
+               zslCompare(zsl, x->level[i].forward->scores, x->level[i].forward->ele, scores, ele) < 0) {
             x = x->level[i].forward;
         }
         update[i] = x;
     }
 
     x = x->level[0].forward;
-    if (x && x->score == score && x->ele == ele) {
+    if (x && x->ele == ele && zslScoresEqual(x->scores, scores, zsl->nkeys)) {
         _zslDeleteNode(zsl, x, update);
         if (!node) {
             _zslFreeNode(x);
@@ -302,8 +354,8 @@ skiplistNode *zslGetElementByRank(const skiplist *zsl, size_t rank) {
     return NULL;
 }
 
-size_t zslGetRank(const skiplist *zsl, int64_t score, objid ele) {
-    if (!zsl) {
+size_t zslGetRank(const skiplist *zsl, const int64_t *scores, objid ele) {
+    if (!zsl || !scores) {
         return 0;
     }
 
@@ -311,13 +363,11 @@ size_t zslGetRank(const skiplist *zsl, int64_t score, objid ele) {
     size_t rank = 0;
     for (int i = zsl->level - 1; i >= 0; i--) {
         while (x->level[i].forward &&
-               (x->level[i].forward->score < score ||
-                (x->level[i].forward->score == score &&
-                 _objid_cmp(x->level[i].forward->ele, ele) <= 0))) {
+               zslCompare(zsl, x->level[i].forward->scores, x->level[i].forward->ele, scores, ele) <= 0) {
             rank += x->level[i].span;
             x = x->level[i].forward;
         }
-        if (x != zsl->header && x->score == score && x->ele == ele) {
+        if (x != zsl->header && x->ele == ele && zslScoresEqual(x->scores, scores, zsl->nkeys)) {
             return rank;
         }
     }
@@ -376,25 +426,27 @@ size_t zsetGetLength(const zset *zs) {
     return zs->zsl->length;
 }
 
-size_t zsetGetRank(const zset *zs, int64_t score, objid ele) {
+uint8_t zsetGetDims(const zset *zs) {
     if (!zs || !zs->zsl) {
         return 0;
     }
-    size_t rank = zslGetRank(zs->zsl, score, ele);
-    if (rank == 0) {
-        return 0;
-    }
-    return zs->reverse ? (zs->zsl->length - rank + 1) : rank;
+    return zs->zsl->nkeys;
 }
 
-int zsetWouldBeEvicted(const zset *zs, int64_t score, objid ele) {
-    if (!zs || !zs->zsl || zs->max_length == 0 || zs->zsl->length < zs->max_length) {
+size_t zsetGetRank(const zset *zs, const int64_t *scores, objid ele) {
+    if (!zs || !zs->zsl) {
         return 0;
     }
-    const skiplistNode *worst = zs->reverse ? zs->zsl->header->level[0].forward : zs->zsl->tail;
+    return zslGetRank(zs->zsl, scores, ele);
+}
+
+int zsetWouldBeEvicted(const zset *zs, const int64_t *scores, objid ele) {
+    if (!zs || !zs->zsl || !scores || zs->max_length == 0 || zs->zsl->length < zs->max_length) {
+        return 0;
+    }
+    const skiplistNode *worst = zs->zsl->tail;
     if (!worst) {
         return 0;
     }
-    int cmp = (score < worst->score) ? -1 : (score > worst->score ? 1 : _objid_cmp(ele, worst->ele));
-    return zs->reverse ? (cmp < 0) : (cmp > 0);
+    return zslCompare(zs->zsl, scores, ele, worst->scores, worst->ele) > 0;
 }
