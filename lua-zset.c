@@ -25,6 +25,13 @@ static zset *check_zset(lua_State *L, int idx) {
     return ud->ob;
 }
 
+static objid check_key(lua_State *L, int idx) {
+    if (!lua_isinteger(L, idx)) {
+        luaL_argerror(L, idx, "key must be an integer");
+    }
+    return (objid)lua_tointeger(L, idx);
+}
+
 static int8_t parse_dir_value(lua_State *L, int val_idx, int arg_idx) {
     if (lua_isinteger(L, val_idx)) {
         lua_Integer v = lua_tointeger(L, val_idx);
@@ -86,8 +93,14 @@ static void parse_order_arg(lua_State *L, int arg_idx,
             if ((uint8_t)k > max_k) {
                 max_k = (uint8_t)k;
             }
-        } else if (lua_type(L, -2) == LUA_TSTRING && strcmp(lua_tostring(L, -2), "key_dir") == 0) {
-            key_dir = parse_dir_value(L, -1, arg_idx);
+        } else if (lua_type(L, -2) == LUA_TSTRING) {
+            size_t klen = 0;
+            const char *ks = lua_tolstring(L, -2, &klen);
+            if (klen == sizeof("key_dir") - 1 && memcmp(ks, "key_dir", sizeof("key_dir") - 1) == 0) {
+                key_dir = parse_dir_value(L, -1, arg_idx);
+            } else {
+                luaL_argerror(L, arg_idx, "unexpected key in order table (only 1..8 and 'key_dir' allowed)");
+            }
         } else {
             luaL_argerror(L, arg_idx, "unexpected key in order table (only 1..8 and 'key_dir' allowed)");
         }
@@ -155,7 +168,7 @@ static int lcreate(lua_State *L) {
 /* update / update_if_better(self, key, s1, ..., sn) -> action, evicted_key|nil */
 static int do_update(lua_State *L, int only_if_better) {
     zset *zs = check_zset(L, 1);
-    objid ele = (objid)luaL_checkinteger(L, 2);
+    objid ele = check_key(L, 2);
     int64_t newscores[ZSET_MAX_KEYS];
     read_scores(L, zs, 3, newscores);
 
@@ -295,7 +308,7 @@ static int lupdate_if_better(lua_State *L) {
 /* getscore(self, key) -> s1, ..., sn | nil */
 static int lgetscore(lua_State *L) {
     zset *zs = check_zset(L, 1);
-    objid ele = (objid)luaL_checkinteger(L, 2);
+    objid ele = check_key(L, 2);
 
     lua_getiuservalue(L, 1, 1);
     lua_pushinteger(L, (lua_Integer)ele);
@@ -316,7 +329,7 @@ static int lgetscore(lua_State *L) {
 /* rank(self, key) -> rank(1-based) | nil */
 static int lrank(lua_State *L) {
     zset *zs = check_zset(L, 1);
-    objid ele = (objid)luaL_checkinteger(L, 2);
+    objid ele = check_key(L, 2);
 
     lua_getiuservalue(L, 1, 1);
     lua_pushinteger(L, (lua_Integer)ele);
@@ -338,7 +351,7 @@ static int lrank(lua_State *L) {
 /* delete(self, key) -> boolean */
 static int ldelete(lua_State *L) {
     zset *zs = check_zset(L, 1);
-    objid ele = (objid)luaL_checkinteger(L, 2);
+    objid ele = check_key(L, 2);
 
     lua_getiuservalue(L, 1, 1);
     int node_tbl = lua_gettop(L);
