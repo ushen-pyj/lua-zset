@@ -2,6 +2,7 @@ LUA_INC ?=
 LUA_LIB ?= -L/usr/local/bin -llua5.4
 EXTRA_CFLAGS ?=
 CFLAGS := -O2 -Wall -Wextra -fPIC -std=c11 $(EXTRA_CFLAGS)
+TARGET ?= zset/core.so
 CC ?= gcc
 
 UNAME := $(shell uname)
@@ -13,15 +14,17 @@ endif
 
 OBJS := zset.o lua-zset.o
 
-all: zset.so
+all: $(TARGET)
 
-linux: zset.so
+linux: $(TARGET)
 
-zset.so: $(OBJS)
+$(TARGET): $(OBJS)
+	@mkdir -p $(dir $@)
 	$(CC) $(SHARED) -o $@ $(OBJS)
 
 lua-zset: $(OBJS)
-	$(CC) -shared -o $@.dll $(OBJS) $(LUA_LIB)
+	@mkdir -p zset
+	$(CC) -shared -o zset/core.dll $(OBJS) $(LUA_LIB)
 
 zset.o: zset.c zset.h
 	$(CC) $(CFLAGS) -I. -c -o $@ zset.c
@@ -37,6 +40,7 @@ endif
 		|| { echo "lua.h not found in LUA_INC=$(LUA_INC)" >&2; exit 1; }
 
 clean:
-	rm -f zset.so lua-zset.dll $(OBJS)
+	rm -f $(TARGET) zset/core.dll $(OBJS)
+	@rmdir zset 2>/dev/null || true
 
 .PHONY: all linux lua-zset clean check-lua-inc

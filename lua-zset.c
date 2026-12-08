@@ -6,7 +6,12 @@
 
 _Static_assert(sizeof(lua_Integer) == sizeof(int64_t), "lua-zset requires 64-bit lua_Integer");
 
-static const char *zset_metatable = "lua-zset";
+#define ZSET_ACT_INSERTED  1
+#define ZSET_ACT_UPDATED   2
+#define ZSET_ACT_UNCHANGED 3
+#define ZSET_ACT_REJECTED  4
+
+static const char *zset_metatable = "zset.core";
 
 typedef struct lua_zset {
     zset *ob;
@@ -122,6 +127,7 @@ static int lfree(lua_State *L) {
     return 0;
 }
 
+/* create(max_length?, order?) -> userdata */
 static int lcreate(lua_State *L) {
     lua_Integer max_length = luaL_optinteger(L, 1, 0);
     luaL_argcheck(L, max_length >= 0 && (uint64_t)max_length <= SIZE_MAX, 1, "max_length out of range");
@@ -146,6 +152,7 @@ static int lcreate(lua_State *L) {
     return 1;
 }
 
+/* update / update_if_better(self, key, s1, ..., sn) -> action, evicted_key|nil */
 static int do_update(lua_State *L, int only_if_better) {
     zset *zs = check_zset(L, 1);
     objid ele = (objid)luaL_checkinteger(L, 2);
@@ -156,6 +163,10 @@ static int do_update(lua_State *L, int only_if_better) {
     lua_getiuservalue(L, 1, 1);
     int node_tbl = lua_gettop(L);
 
+    int action = ZSET_ACT_UNCHANGED;
+    int has_evicted = 0;
+    objid evicted_ele = 0;
+
     for (;;) {
         lua_pushinteger(L, (lua_Integer)ele);
         int t = lua_rawget(L, node_tbl);
@@ -164,13 +175,9 @@ static int do_update(lua_State *L, int only_if_better) {
 
         if (oldnode == NULL) {
             if (zsetWouldBeEvicted(zs, newscores, ele)) {
-                if (only_if_better) {
-                    lua_pushboolean(L, 0);
-                }
-                lua_createtable(L, 1, 0);
-                lua_pushinteger(L, (lua_Integer)ele);
-                lua_rawseti(L, -2, 1);
-                return only_if_better ? 2 : 1;
+                lua_pushinteger(L, ZSET_ACT_REJECTED);
+                lua_pushnil(L);
+                return 2;
             }
 
             /* Reserve slot in node_tbl first so Lua OOM never leaves an orphan node in skiplist.
@@ -197,13 +204,9 @@ static int do_update(lua_State *L, int only_if_better) {
                 lua_pushinteger(L, (lua_Integer)ele);
                 lua_pushnil(L);
                 lua_rawset(L, node_tbl);
-                if (only_if_better) {
-                    lua_pushboolean(L, 0);
-                }
-                lua_createtable(L, 1, 0);
-                lua_pushinteger(L, (lua_Integer)ele);
-                lua_rawseti(L, -2, 1);
-                return only_if_better ? 2 : 1;
+                lua_pushinteger(L, ZSET_ACT_REJECTED);
+                lua_pushnil(L);
+                return 2;
             }
 
             skiplistNode *newnode = zslInsert(zs->zsl, newscores, ele);
@@ -218,84 +221,67 @@ static int do_update(lua_State *L, int only_if_better) {
             lua_pushinteger(L, (lua_Integer)ele);
             lua_pushlightuserdata(L, newnode);
             lua_rawset(L, node_tbl);
+            action = ZSET_ACT_INSERTED;
             break;
         } else {
             if (only_if_better) {
                 if (zslCompare(zs->zsl, newscores, ele, oldnode->scores, ele) >= 0) {
-                    lua_pushboolean(L, 0);
+                    lua_pushinteger(L, ZSET_ACT_UNCHANGED);
                     lua_pushnil(L);
                     return 2;
                 }
             }
-            if (!zslScoresEqual(oldnode->scores, newscores, nkeys)) {
-                skiplistNode *newnode = zslUpdateScore(zs->zsl, oldnode->scores, ele, newscores);
-                if (newnode == NULL) {
-                    return luaL_error(L, "failed to update zset score");
-                }
-                if (newnode != oldnode) {
-                    /* Updating an existing key does not allocate in Lua. */
-                    lua_pushinteger(L, (lua_Integer)ele);
-                    lua_pushlightuserdata(L, newnode);
-                    lua_rawset(L, node_tbl);
-                }
+            if (zslScoresEqual(oldnode->scores, newscores, nkeys)) {
+                lua_pushinteger(L, ZSET_ACT_UNCHANGED);
+                lua_pushnil(L);
+                return 2;
             }
+            skiplistNode *newnode = zslUpdateScore(zs->zsl, oldnode->scores, ele, newscores);
+            if (newnode == NULL) {
+                return luaL_error(L, "failed to update zset score");
+            }
+            if (newnode != oldnode) {
+                /* Updating an existing key does not allocate in Lua. */
+                lua_pushinteger(L, (lua_Integer)ele);
+                lua_pushlightuserdata(L, newnode);
+                lua_rawset(L, node_tbl);
+            }
+            action = ZSET_ACT_UPDATED;
             break;
         }
     }
 
-    size_t len = zsetGetLength(zs);
-    if (zs->max_length > 0 && len > zs->max_length) {
-        size_t excess = len - zs->max_length;
-        int narr = (excess > (size_t)INT_MAX) ? INT_MAX : (int)excess;
-        if (only_if_better) {
-            lua_pushboolean(L, 1);
-        }
-        lua_createtable(L, narr, 0);
-        int result_tbl = lua_gettop(L);
-        lua_Integer out_idx = 0;
-
-        /* Refresh node_tbl in case lua_createtable triggered a GC finalizer calling clear(). */
-        lua_getiuservalue(L, 1, 1);
-        lua_replace(L, node_tbl);
-
+    if (zs->max_length > 0 && zsetGetLength(zs) > zs->max_length) {
+        /* max_length is immutable so a single insert exceeds it by at most 1;
+         * loop defensively to guarantee length <= max_length invariant. */
         while (zsetGetLength(zs) > zs->max_length) {
-            size_t cur_len = zsetGetLength(zs);
-            size_t batch = cur_len - zs->max_length;
-            if (batch > 16) {
-                batch = 16;
-            }
-            size_t del_start = zs->max_length + 1;
-            size_t del_end = zs->max_length + batch;
             objid buf[16];
-            size_t removed = zslDeleteRangeByRank(zs->zsl, del_start, del_end, buf, batch);
+            size_t excess = zsetGetLength(zs) - zs->max_length;
+            size_t batch = (excess > 16) ? 16 : excess;
+            size_t removed = zslDeleteRangeByRank(zs->zsl, zs->max_length + 1,
+                                                  zs->max_length + batch, buf, batch);
             if (removed == 0) {
                 break;
             }
-            /* Remove all evicted keys from node_tbl first (no allocation). */
             for (size_t i = 0; i < removed; i++) {
                 lua_pushinteger(L, (lua_Integer)buf[i]);
                 lua_pushnil(L);
                 lua_rawset(L, node_tbl);
             }
-            for (size_t i = 0; i < removed; i++) {
-                lua_pushinteger(L, (lua_Integer)buf[i]);
-                lua_rawseti(L, result_tbl, ++out_idx);
+            if (!has_evicted) {
+                evicted_ele = buf[0];
+                has_evicted = 1;
             }
         }
-        if (out_idx == 0) {
-            lua_pop(L, 1);
-            lua_pushnil(L);
-        }
-        return only_if_better ? 2 : 1;
     }
 
-    if (only_if_better) {
-        lua_pushboolean(L, 1);
+    lua_pushinteger(L, action);
+    if (has_evicted) {
+        lua_pushinteger(L, (lua_Integer)evicted_ele);
+    } else {
         lua_pushnil(L);
-        return 2;
     }
-    lua_pushnil(L);
-    return 1;
+    return 2;
 }
 
 static int lupdate(lua_State *L) {
@@ -306,6 +292,7 @@ static int lupdate_if_better(lua_State *L) {
     return do_update(L, 1);
 }
 
+/* getscore(self, key) -> s1, ..., sn | nil */
 static int lgetscore(lua_State *L) {
     zset *zs = check_zset(L, 1);
     objid ele = (objid)luaL_checkinteger(L, 2);
@@ -326,6 +313,7 @@ static int lgetscore(lua_State *L) {
     return (int)nkeys;
 }
 
+/* rank(self, key) -> rank(1-based) | nil */
 static int lrank(lua_State *L) {
     zset *zs = check_zset(L, 1);
     objid ele = (objid)luaL_checkinteger(L, 2);
@@ -347,6 +335,7 @@ static int lrank(lua_State *L) {
     return 1;
 }
 
+/* delete(self, key) -> boolean */
 static int ldelete(lua_State *L) {
     zset *zs = check_zset(L, 1);
     objid ele = (objid)luaL_checkinteger(L, 2);
@@ -416,6 +405,7 @@ typedef struct zset_range_item {
 
 #define RANGE_STACK_BUF_SIZE 64
 
+/* range(self, start, stop) -> entry[] */
 static int lrange(lua_State *L) {
     zset *zs = check_zset(L, 1);
     lua_Integer start = luaL_checkinteger(L, 2);
@@ -563,7 +553,7 @@ static const struct luaL_Reg zset_methods[] = {
     {NULL, NULL}
 };
 
-int luaopen_zset(lua_State *L) {
+int luaopen_zset_core(lua_State *L) {
     luaL_newmetatable(L, zset_metatable);
     luaL_newlib(L, zset_methods);
     lua_setfield(L, -2, "__index");
@@ -576,5 +566,13 @@ int luaopen_zset(lua_State *L) {
     lua_pop(L, 1);
 
     luaL_newlib(L, zsetlib);
+    lua_pushinteger(L, ZSET_ACT_INSERTED);
+    lua_setfield(L, -2, "INSERTED");
+    lua_pushinteger(L, ZSET_ACT_UPDATED);
+    lua_setfield(L, -2, "UPDATED");
+    lua_pushinteger(L, ZSET_ACT_UNCHANGED);
+    lua_setfield(L, -2, "UNCHANGED");
+    lua_pushinteger(L, ZSET_ACT_REJECTED);
+    lua_setfield(L, -2, "REJECTED");
     return 1;
 }

@@ -1,4 +1,7 @@
-`key` 和各维 `score` 均为 64 位有符号整数（Lua 5.4 原生 `integer`），需要业务侧为每个元素提供唯一整数 ID。支持 **1~8 维复合排序键**，所有比较均在纯 C 层完成，无 Lua 回调开销。
+基于跳表实现的 64 位整数有序集合，采用 **`zset.core`（C 算法核心）+ `zset.lua`（Lua 业务封装）** 两层结构：
+
+- **`zset.core`**（`zset/core.so`）：纯 C 跳表实现，支持 **1~8 维复合 64 位整数排序键**，不持有业务对象、不在 C 内调回 Lua；单次更新零临时表分配，返回精确的 `(action, evicted_key)`。
+- **`zset`**（`zset.lua`）：在 Lua 层托管每个 `key` 对应的业务 `data` 并分发正交事件回调（`on_set` / `on_del`），回调在状态提交且退出 C 栈后触发，**可安全 `yield`（如 skynet RPC）或重入**；同时提供无事件 `restore` 用于存盘加载。
 
 ## 排序与同分规则
 
@@ -7,9 +10,18 @@
 - **单维升序（默认，`order = nil` / `false` / `0`）**：`score` 越小越靠前，同分 `key` 越小越靠前。
 - **单维降序（`order = true` / 非 `0` 整数）**：`score` 越大越靠前，同分 `key` 越大越靠前（兼容旧 `reverse` 行为）。
 - **多维排序规格表（`order = { dir1, dir2, ..., key_dir = dir }`）**：
-  - 数组部分按顺序声明 1~8 维 `score` 的排序方向，每一维使用 `1`（升序）或 `-1`（降序）。
+  - 数组部分按顺序声明 1~8 维 `score` 的排序方向，每一维仅接受 `1`（升序）或 `-1`（降序）。
   - 可选字段 `key_dir` 指定所有分值维度相等时按 `key` 决胜的方向，默认 `1`（升序，即小 `key` 靠前）。
   - 示例：`{ -1 }`（等价于 `{ -1, key_dir = 1 }`）表示单维降序且同分小 `key` 靠前；`{ -1, -1, 1 }` 表示主分降序、次分降序、时间升序、同分小 `key` 靠前。
+
+## 状态常量（`action`）
+
+`update` 与 `update_if_better` 返回的状态码：
+
+- `INSERTED (1)`：原不在榜，本次新上榜（若挤掉原末尾，第二个返回值为被挤掉的 `evicted_key`，否则为 `nil`）
+- `UPDATED (2)`：原已在榜，本次分值变化并仍在榜（`evicted_key` 为 `nil`）
+- `UNCHANGED (3)`：原已在榜，分值未变，或 `update_if_better` 未更优（`evicted_key` 为 `nil`）
+- `REJECTED (4)`：原不在榜，因满榜排不进末尾而未入榜（`evicted_key` 为 `nil`）
 
 ## 编译
 
@@ -19,66 +31,51 @@
 make LUA_INC=/path/to/skynet/3rd/lua
 ```
 
+编译产物为 `zset/core.so`，部署时将 `zset/core.so` 放入 `luaclib/`，将 `zset.lua` 放入 `lualib/`。
+
 ## 使用示例
 
-1. **加载模块**
+### 1. 业务封装层 `require "zset"`（托管 `data` + 回调）
 
 ```lua
 local zset = require "zset"
+
+-- 3 维排行榜：主分降序、战力降序、达标时间升序，同分默认小 key 靠前
+local rank = zset.create(100, { -1, -1, 1 }, {
+    on_set = function(key, data, prev_data, is_new)
+        -- is_new == true: 新上榜；false: 在榜更新（不再误触发 on_del）
+    end,
+    on_del = function(key, data, reason)
+        -- key / data 永远是被下榜的记录自身；reason 为 "evict"（被挤掉）或 "remove"（主动删）
+    end,
+})
+
+-- 存盘恢复（不触发 on_set / on_del）
+rank:restore(1001, { name = "A" }, 5000, 120000, 1700000100)
+
+-- 正常写入 / 仅保留历史最好成绩
+local ok, action, evicted = rank:update(1002, { name = "B" }, 5200, 110000, 1700000200)
+local changed = rank:update_if_better(1001, { name = "A" }, 4800, 130000, 1700000300) -- false
+
+-- 查询
+local s1, s2, s3 = rank:getscore(1002)
+local data = rank:getdata(1002)
+local r = rank:rank(1002)
+local top10 = rank:range(0, 9) -- 每项含 { key, score, scores, rank, data }
+
+-- 主动删除与清空
+rank:delete(1001) -- 触发 on_del(1001, data, "remove")
+rank:clear()      -- 立刻清空全部节点与业务数据（不触发 on_del）
 ```
 
-2. **创建有序集合**
+### 2. 纯算法底层 `require "zset.core"`（无 `data` 与回调场景）
 
 ```lua
-local zs = zset.create(1000)                      -- 默认单维升序，最大长度 1000（0 表示不限制）
--- local zs = zset.create(1000, true)             -- 单维降序（同分大 key 靠前）
--- local zs = zset.create(1000, { -1 })              -- 单维降序，同分小 key 靠前
--- local zs = zset.create(1000, { -1, -1, 1 })       -- 3 维：主分降序、次分降序、时间升序，同分小 key 靠前
--- local zs = zset.create(1000, { -1, 1, key_dir = -1 }) -- 显式指定同分大 key 靠前
-```
+local core = require "zset.core"
 
-3. **插入或更新元素分数**
-
-```lua
-local zs = zset.create(2)
-zs:update(1001, 88) -- 未触发淘汰，返回 nil
-zs:update(1002, 77) -- 未触发淘汰，返回 nil
-local evicted = zs:update(1003, 99) -- 超出长度时返回被淘汰的 key 列表，如 {1003}
-
--- 多维排行榜（例如：主分降序、战力降序、达标时间升序）
-local rank = zset.create(100, { -1, -1, 1 })
-rank:update(1001, 5000, 120000, 1700000100)
-
--- 仅当更优时更新（保留历史最好成绩）
-local updated, ev = rank:update_if_better(1001, 4800, 130000, 1700000200) -- false, nil
-local updated2, ev2 = rank:update_if_better(1001, 5000, 130000, 1700000300) -- true, nil
-```
-
-4. **获取元素分数、维度与名次**
-
-```lua
-local score = zs:getscore(1001)       -- 单维返回 1 个整数，不存在返回 nil
-local s1, s2, s3 = rank:getscore(1001) -- 多维按维度多返回值返回，零 table 分配
-local r = zs:rank(1001)               -- 1-based 名次，不存在返回 nil
-local count = zs:len()                -- 当前元素数量（同样支持 #zs）
-local dims = rank:dims()              -- 维度数，此处为 3
-```
-
-5. **删除元素与清空**
-
-```lua
-local deleted = zs:delete(1002) -- 返回 boolean，表示元素原是否存在并被删除
-zs:clear()                      -- 清空集合，保留 max_length 与排序配置
-```
-
-6. **范围查询**
-
-```lua
-local res = zs:range(0, 9)  -- 0-based 闭区间，获取第 1~10 名
-local all = zs:range(0, -1) -- 支持负数索引，-1 表示最后一名
-for i, v in ipairs(res) do
-    -- 单维：v = { key = ..., score = s1, rank = 1..N }
-    -- 多维：v = { key = ..., score = s1, scores = { s1, s2, ... }, rank = 1..N }
-    print(v.key, v.score, v.rank)
-end
+local c = core.create(2, { -1 })
+local act, ev = c:update(1001, 88) -- core.INSERTED, nil
+act, ev = c:update(1002, 77)       -- core.INSERTED, nil
+act, ev = c:update(1003, 50)       -- core.REJECTED, nil（满榜未入榜）
+act, ev = c:update(1004, 99)       -- core.INSERTED, 1002（上榜并挤掉 1002）
 ```
