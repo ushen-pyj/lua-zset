@@ -27,10 +27,10 @@ static uint64_t _zslNextRand(skiplist *zsl) {
 static int _zslRandomLevel(skiplist *zsl) {
     static const uint64_t threshold = (uint64_t)(ZSKIPLIST_P * 0x10000);
     int level = 1;
-    while ((_zslNextRand(zsl) & 0xFFFF) < threshold) {
+    while (level < ZSKIPLIST_MAXLEVEL && (_zslNextRand(zsl) >> 48) < threshold) {
         level += 1;
     }
-    return (level < ZSKIPLIST_MAXLEVEL) ? level : ZSKIPLIST_MAXLEVEL;
+    return level;
 }
 
 static skiplistNode *_zslCreateNode(int level, int64_t score, objid ele) {
@@ -99,7 +99,7 @@ static void _zslFree(skiplist *zsl) {
 static void _zslDeleteNode(skiplist *zsl, skiplistNode *x, skiplistNode **update) {
     for (int i = 0; i < zsl->level; i++) {
         if (update[i]->level[i].forward == x) {
-            update[i]->level[i].span += x->level[i].span - 1;
+            update[i]->level[i].span = update[i]->level[i].span + x->level[i].span - 1;
             update[i]->level[i].forward = x->level[i].forward;
         } else {
             update[i]->level[i].span -= 1;
@@ -331,6 +331,15 @@ size_t zslDeleteRangeByRank(skiplist *zsl, size_t start, size_t end, objid *remo
     if (end > zsl->length) {
         end = zsl->length;
     }
+    if (removed_buf) {
+        if (buf_cap == 0) {
+            return 0;
+        }
+        size_t count = end - start + 1;
+        if (count > buf_cap) {
+            end = start + buf_cap - 1;
+        }
+    }
 
     skiplistNode *update[ZSKIPLIST_MAXLEVEL];
     size_t traversed = 0;
@@ -348,7 +357,7 @@ size_t zslDeleteRangeByRank(skiplist *zsl, size_t start, size_t end, objid *remo
     size_t removed = 0;
     while (x && traversed <= end) {
         skiplistNode *next = x->level[0].forward;
-        if (removed_buf && removed < buf_cap) {
+        if (removed_buf) {
             removed_buf[removed] = x->ele;
         }
         _zslDeleteNode(zsl, x, update);
@@ -376,4 +385,16 @@ size_t zsetGetRank(const zset *zs, int64_t score, objid ele) {
         return 0;
     }
     return zs->reverse ? (zs->zsl->length - rank + 1) : rank;
+}
+
+int zsetWouldBeEvicted(const zset *zs, int64_t score, objid ele) {
+    if (!zs || !zs->zsl || zs->max_length == 0 || zs->zsl->length < zs->max_length) {
+        return 0;
+    }
+    const skiplistNode *worst = zs->reverse ? zs->zsl->header->level[0].forward : zs->zsl->tail;
+    if (!worst) {
+        return 0;
+    }
+    int cmp = (score < worst->score) ? -1 : (score > worst->score ? 1 : _objid_cmp(ele, worst->ele));
+    return zs->reverse ? (cmp < 0) : (cmp > 0);
 }

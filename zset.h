@@ -41,9 +41,13 @@ skiplistNode *zslUpdateScore(skiplist *zsl, int64_t curscore, objid ele, int64_t
 int zslDelete(skiplist *zsl, int64_t score, objid ele, skiplistNode **node);
 skiplistNode *zslGetElementByRank(const skiplist *zsl, size_t rank);
 size_t zslGetRank(const skiplist *zsl, int64_t score, objid ele);
+/* Deletes elements in 1-based rank range [start, end].
+ * When removed_buf is non-NULL, deletes at most buf_cap elements and writes
+ * all deleted IDs into removed_buf; returns the actual number deleted. */
 size_t zslDeleteRangeByRank(skiplist *zsl, size_t start, size_t end, objid *removed_buf, size_t buf_cap);
 
 size_t zsetGetLength(const zset *zs);
 size_t zsetGetRank(const zset *zs, int64_t score, objid ele);
+int zsetWouldBeEvicted(const zset *zs, int64_t score, objid ele);
 
 #endif /* ZSET_H */
