@@ -230,6 +230,13 @@ static int normalize_range(size_t len, lua_Integer start, lua_Integer end,
     return 1;
 }
 
+typedef struct zset_range_item {
+    objid ele;
+    int64_t score;
+} zset_range_item;
+
+#define RANGE_STACK_BUF_SIZE 64
+
 static int lrange(lua_State *L) {
     zset *zs = check_zset(L, 1);
     lua_Integer start = luaL_checkinteger(L, 2);
@@ -245,6 +252,40 @@ static int lrange(lua_State *L) {
 
     size_t count = real_end - real_start + 1;
 
+    zset_range_item stack_buf[RANGE_STACK_BUF_SIZE];
+    zset_range_item *items = stack_buf;
+    int has_ud_buf = 0;
+
+    if (count > RANGE_STACK_BUF_SIZE) {
+        size_t cap = 0;
+        for (;;) {
+            if (count > SIZE_MAX / sizeof(zset_range_item)) {
+                return luaL_error(L, "range size overflow");
+            }
+            if (has_ud_buf) {
+                lua_pop(L, 1);
+                has_ud_buf = 0;
+            }
+            items = (zset_range_item *)lua_newuserdatauv(L, count * sizeof(zset_range_item), 0);
+            has_ud_buf = 1;
+            cap = count;
+
+            /* lua_newuserdatauv may trigger GC finalizers that mutate zs;
+             * recompute the range against the post-GC state. */
+            len = zsetGetLength(zs);
+            if (!normalize_range(len, start, end, &real_start, &real_end)) {
+                lua_pop(L, 1);
+                lua_createtable(L, 0, 0);
+                return 1;
+            }
+            count = real_end - real_start + 1;
+            if (count <= cap) {
+                break;
+            }
+        }
+    }
+
+    /* No Lua API calls until the snapshot completes, so skiplist nodes stay valid. */
     skiplistNode *ln;
     if (zs->reverse) {
         size_t rank = len - real_start;
@@ -253,7 +294,14 @@ static int lrange(lua_State *L) {
         ln = (real_start == 0) ? zs->zsl->header->level[0].forward : zslGetElementByRank(zs->zsl, real_start + 1);
     }
 
-    int narr = (count > (size_t)INT_MAX) ? INT_MAX : (int)count;
+    size_t actual = 0;
+    for (; actual < count && ln != NULL; actual++) {
+        items[actual].ele = ln->ele;
+        items[actual].score = ln->score;
+        ln = zs->reverse ? ln->backward : ln->level[0].forward;
+    }
+
+    int narr = (actual > (size_t)INT_MAX) ? INT_MAX : (int)actual;
     lua_createtable(L, narr, 0);
     int res_tbl = lua_gettop(L);
     lua_pushliteral(L, "key");
@@ -263,15 +311,15 @@ static int lrange(lua_State *L) {
     lua_pushliteral(L, "rank");
     int k_rank = lua_gettop(L);
 
-    for (size_t i = 0; i < count && ln != NULL; i++) {
+    for (size_t i = 0; i < actual; i++) {
         lua_createtable(L, 0, 3);
 
         lua_pushvalue(L, k_key);
-        lua_pushinteger(L, (lua_Integer)ln->ele);
+        lua_pushinteger(L, (lua_Integer)items[i].ele);
         lua_rawset(L, -3);
 
         lua_pushvalue(L, k_score);
-        lua_pushinteger(L, (lua_Integer)ln->score);
+        lua_pushinteger(L, (lua_Integer)items[i].score);
         lua_rawset(L, -3);
 
         lua_pushvalue(L, k_rank);
@@ -279,7 +327,6 @@ static int lrange(lua_State *L) {
         lua_rawset(L, -3);
 
         lua_rawseti(L, res_tbl, (lua_Integer)(i + 1));
-        ln = zs->reverse ? ln->backward : ln->level[0].forward;
     }
 
     lua_pop(L, 3);
