@@ -40,9 +40,6 @@ local REJECTED = core.REJECTED
 local Zset = {}
 local Zset_mt = {
     __index = Zset,
-    ---返回当前元素数量（供 `#zs` 调用）。
-    ---@param self zset.Zset
-    ---@return integer
     __len = function(self)
         return self._core:len()
     end,
