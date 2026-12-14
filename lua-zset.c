@@ -305,6 +305,18 @@ static int lupdate_if_better(lua_State *L) {
     return do_update(L, 1);
 }
 
+/* has(self, key) -> boolean */
+static int lhas(lua_State *L) {
+    check_zset(L, 1);
+    objid ele = check_key(L, 2);
+
+    lua_getiuservalue(L, 1, 1);
+    lua_pushinteger(L, (lua_Integer)ele);
+    int exists = (lua_rawget(L, -2) == LUA_TLIGHTUSERDATA);
+    lua_pushboolean(L, exists);
+    return 1;
+}
+
 /* getscore(self, key) -> s1, ..., sn | nil */
 static int lgetscore(lua_State *L) {
     zset *zs = check_zset(L, 1);
@@ -528,6 +540,80 @@ static int lrange(lua_State *L) {
     return 1;
 }
 
+#define RANGE_KEYS_STACK_BUF_SIZE 128
+
+/* range_keys(self, start?, stop?) -> key[] */
+static int lrange_keys(lua_State *L) {
+    zset *zs = check_zset(L, 1);
+    lua_Integer start = luaL_optinteger(L, 2, 0);
+    lua_Integer end = luaL_optinteger(L, 3, -1);
+
+    size_t len = zsetGetLength(zs);
+    size_t real_start = 0;
+    size_t real_end = 0;
+    if (!normalize_range(len, start, end, &real_start, &real_end)) {
+        lua_createtable(L, 0, 0);
+        return 1;
+    }
+
+    size_t count = real_end - real_start + 1;
+
+    objid stack_buf[RANGE_KEYS_STACK_BUF_SIZE];
+    objid *keys = stack_buf;
+    int has_ud_buf = 0;
+
+    if (count > RANGE_KEYS_STACK_BUF_SIZE) {
+        size_t cap = 0;
+        for (;;) {
+            if (count > SIZE_MAX / sizeof(objid)) {
+                return luaL_error(L, "range size overflow");
+            }
+            if (has_ud_buf) {
+                lua_pop(L, 1);
+                has_ud_buf = 0;
+            }
+            keys = (objid *)lua_newuserdatauv(L, count * sizeof(objid), 0);
+            has_ud_buf = 1;
+            cap = count;
+
+            /* lua_newuserdatauv may trigger GC finalizers that mutate zs;
+             * recompute the range against the post-GC state. */
+            len = zsetGetLength(zs);
+            if (!normalize_range(len, start, end, &real_start, &real_end)) {
+                lua_pop(L, 1);
+                lua_createtable(L, 0, 0);
+                return 1;
+            }
+            count = real_end - real_start + 1;
+            if (count <= cap) {
+                break;
+            }
+        }
+    }
+
+    /* No Lua API calls until the snapshot completes, so skiplist nodes stay valid. */
+    skiplistNode *ln = (real_start == 0)
+        ? zs->zsl->header->level[0].forward
+        : zslGetElementByRank(zs->zsl, real_start + 1);
+
+    size_t actual = 0;
+    for (; actual < count && ln != NULL; actual++) {
+        keys[actual] = ln->ele;
+        ln = ln->level[0].forward;
+    }
+
+    int narr = (actual > (size_t)INT_MAX) ? INT_MAX : (int)actual;
+    lua_createtable(L, narr, 0);
+    int res_tbl = lua_gettop(L);
+
+    for (size_t i = 0; i < actual; i++) {
+        lua_pushinteger(L, (lua_Integer)keys[i]);
+        lua_rawseti(L, res_tbl, (lua_Integer)(i + 1));
+    }
+
+    return 1;
+}
+
 static int llen(lua_State *L) {
     zset *zs = check_zset(L, 1);
     lua_pushinteger(L, (lua_Integer)zsetGetLength(zs));
@@ -556,10 +642,12 @@ static const struct luaL_Reg zsetlib[] = {
 static const struct luaL_Reg zset_methods[] = {
     {"update", lupdate},
     {"update_if_better", lupdate_if_better},
+    {"has", lhas},
     {"getscore", lgetscore},
     {"rank", lrank},
     {"delete", ldelete},
     {"range", lrange},
+    {"range_keys", lrange_keys},
     {"len", llen},
     {"dims", ldims},
     {"clear", lclear},

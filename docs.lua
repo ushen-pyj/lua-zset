@@ -48,6 +48,11 @@ function ZsetCore:update(key, score, ...) end
 ---@return integer|nil evicted_key
 function ZsetCore:update_if_better(key, score, ...) end
 
+---判断元素是否存在。
+---@param key integer
+---@return boolean
+function ZsetCore:has(key) end
+
 ---获取元素各维分值（多返回值 `s1, s2, ...`）；不存在返回 `nil`。
 ---@param key integer
 ---@return integer|nil ...
@@ -68,6 +73,13 @@ function ZsetCore:delete(key) end
 ---@param stop integer
 ---@return ZsetCoreRangeEntry[]
 function ZsetCore:range(start, stop) end
+
+---按 0-based 闭区间 `[start, stop]` 仅返回按名次排列的 key 数组（零逐项临时表分配）。
+---省略参数时默认返回全榜（`0, -1`）。
+---@param start? integer
+---@param stop? integer
+---@return integer[]
+function ZsetCore:range_keys(start, stop) end
 
 ---返回当前元素数量（同样支持 `#c`）。
 ---@return integer
@@ -137,6 +149,11 @@ function Zset:restore(key, data, score, ...) end
 ---@return boolean
 function Zset:delete(key) end
 
+---判断元素是否在榜（可区分“在榜但 `data == nil`”与“不在榜”）。
+---@param key integer
+---@return boolean
+function Zset:has(key) end
+
 ---获取元素各维分值（多返回值 `s1, s2, ...`）；不存在返回 `nil`。
 ---@param key integer
 ---@return integer|nil ...
@@ -146,6 +163,14 @@ function Zset:getscore(key) end
 ---@param key integer
 ---@return any
 function Zset:getdata(key) end
+
+---仅更新已在榜元素的关联业务数据，不改动分值与名次。
+---若 `data ~= prev`，先提交状态再触发 `on_set(key, data, prev, false)`（回调内可安全 `yield` 或重入）。
+---元素不在榜时返回 `false`，不写入数据也不触发回调。
+---@param key integer
+---@param data any
+---@return boolean ok 元素是否在榜
+function Zset:setdata(key, data) end
 
 ---获取元素 1-based 名次；不存在返回 `nil`。
 ---@param key integer
@@ -157,6 +182,20 @@ function Zset:rank(key) end
 ---@param stop integer
 ---@return ZsetRangeEntry[]
 function Zset:range(start, stop) end
+
+---按 0-based 闭区间 `[start, stop]` 仅返回按名次排列的 key 数组（零逐项临时表分配）。
+---省略参数时默认返回全榜（`0, -1`）。
+---@param start? integer
+---@param stop? integer
+---@return integer[]
+function Zset:range_keys(start, stop) end
+
+---按 0-based 闭区间 `[start, stop]` 返回轻量快照迭代器，按名次依次产出 `key, data`。
+---省略参数时默认遍历全榜（`0, -1`）；迭代基于 key 快照，遍历期间可安全 `yield` 或修改集合。
+---@param start? integer
+---@param stop? integer
+---@return fun(): integer|nil, any
+function Zset:iter(start, stop) end
 
 ---返回当前元素数量（同样支持 `#zs`）。
 ---@return integer

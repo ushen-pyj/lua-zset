@@ -57,11 +57,17 @@ rank:restore(1001, { name = "A" }, 5000, 120000, 1700000100)
 local ok, action, evicted = rank:update(1002, { name = "B" }, 5200, 110000, 1700000200)
 local changed = rank:update_if_better(1001, { name = "A" }, 4800, 130000, 1700000300) -- false
 
--- 查询
+-- 查询、仅改 data 与轻量遍历
+local exists = rank:has(1002)
 local s1, s2, s3 = rank:getscore(1002)
 local data = rank:getdata(1002)
+rank:setdata(1002, { name = "B2" }) -- 仅更新 data 并触发 on_set，不改分值与名次
 local r = rank:rank(1002)
-local top10 = rank:range(0, 9) -- 每项含 { key, score, scores, rank, data }
+local top10 = rank:range(0, 9)      -- 每项含 { key, score, scores, rank, data }
+local keys = rank:range_keys(0, 9)  -- 仅返回 key 数组（无逐项临时表）
+for key, item_data in rank:iter() do
+    -- 基于 key 快照的轻量遍历，循环内可安全 yield 或修改榜单
+end
 
 -- 主动删除与清空
 rank:delete(1001) -- 触发 on_del(1001, data, "remove")
